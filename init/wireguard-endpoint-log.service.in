@@ -1,0 +1,19 @@
+[Unit]
+Description=Log new WireGuard peer endpoints
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+EnvironmentFile=-@SYSCONFDIR@/wireguard-endpoint-log.conf
+ExecStart=@BINDIR@/wireguard-endpoint-log ${INTERVAL} ${IP_ONLY} ${LOG_FILE} ${ASN} ${GEOIP} $IGNORE_CIDR
+UMask=0077
+RuntimeDirectory=wireguard-endpoint-log
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

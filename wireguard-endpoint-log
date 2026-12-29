@@ -1,25 +1,40 @@
 #!/bin/sh
 
-. /lib/functions.sh
+# UCI, uclient-fetch and jsonfilter are used on OpenWrt, curl and jq elsewhere.
+if [ -e /etc/openwrt_release ]; then
+	OPENWRT=1
+	STATE=/tmp/wireguard-endpoint-log
+	TOOLS='uclient-fetch jsonfilter'
+	. /lib/functions.sh
+else
+	OPENWRT=0
+	STATE=/run/wireguard-endpoint-log/state
+	TOOLS='curl jq'
+	umask 077
+	mkdir -p "${STATE%/*}" || exit 1
+fi
+
+[ "$OPENWRT" = 0 ] && [ $# -ge 5 ] && [ -z "$1$2$3$4$5" ] &&
+	logger -t wireguard-endpoint-log -p daemon.err "no settings read, using defaults: config file missing or not valid UTF-8"
 
 INTERVAL="${1:-2}"
 IP_ONLY="${2:-1}"
 LOG="$3"
-ASN="${4:-1}"
-GEOIP="${5:-1}"
+ASN="${4:-0}"
+GEOIP="${5:-0}"
 [ $# -ge 5 ] && shift 5 || set --
-PREV=/tmp/wireguard-endpoint-log.prev
-CUR=/tmp/wireguard-endpoint-log.cur
-NOMOUNT=/tmp/wireguard-endpoint-log.nomount
-GEO_CACHE=/tmp/wireguard-endpoint-log.geo
-GEO_FAIL=/tmp/wireguard-endpoint-log.geofail
+NOMOUNT=$STATE.nomount
+GEO_CACHE=$STATE.geo
+GEO_FAIL=$STATE.geofail
 GEO_TTL=86400
 GEO_MAX=500
 GEO_BACKOFF=60
+GEO_BUDGET=5
 
 case "$INTERVAL" in
-	''|*[!0-9]*|0) INTERVAL=2 ;;
+	''|*[!0-9]*|0*|??????*) INTERVAL=2 ;;
 esac
+[ "$IP_ONLY" = 0 ] || IP_ONLY=1
 [ "$ASN" = 1 ] || ASN=0
 [ "$GEOIP" = 1 ] || GEOIP=0
 
@@ -48,8 +63,10 @@ esac
 MNT=''
 if [ -n "$LOG" ]; then
 	LOGDIR=$(dirname "$LOG")
-	config_load fstab
-	config_foreach find_mount mount
+	if [ "$OPENWRT" = 1 ]; then
+		config_load fstab
+		config_foreach find_mount mount
+	fi
 fi
 rm -f "$NOMOUNT"
 
@@ -66,7 +83,7 @@ log_file() {
 	fi
 	rm -f "$NOMOUNT"
 	mkdir -p "$LOGDIR"
-	echo "$(date '+%Y%m%d-%H:%M:%S') $*" >> "$LOG"
+	printf '%s %s\n' "$(date '+%Y%m%d-%H:%M:%S')" "$*" >> "$LOG"
 }
 
 log() {
@@ -103,7 +120,7 @@ done
 command -v wg >/dev/null 2>&1 || { logger -t wireguard-endpoint-log -p daemon.err "wg not found, exiting"; exit 1; }
 
 if [ "$ASN" = 1 ] || [ "$GEOIP" = 1 ]; then
-	for t in uclient-fetch jsonfilter; do
+	for t in $TOOLS; do
 		command -v "$t" >/dev/null 2>&1 && continue
 		logger -t wireguard-endpoint-log -p daemon.err "$t not found, disabling asn and geoip"
 		ASN=0
@@ -112,10 +129,6 @@ if [ "$ASN" = 1 ] || [ "$GEOIP" = 1 ]; then
 	done
 fi
 
-# Start from empty state so every current endpoint is logged once per start,
-# including procd restarts (reload, respawn) that skip the init stop hook.
-rm -f "$CUR"
-: > "$PREV"
 logger -t wireguard-endpoint-log -p daemon.info "started interval=${INTERVAL}s ip_only=$IP_ONLY asn=$ASN geoip=$GEOIP${IGNORE:+ ignore=$IGNORE}"
 
 match_peer() {
@@ -127,12 +140,18 @@ match_peer() {
 	config_get name "$1" description
 }
 
-# peer_name <iface> <pubkey>: description of the matching wireguard_<iface> section
+# peer_name <iface> <pubkey>: description of the matching wireguard_<iface>
+# section on OpenWrt, or the name from PEERS elsewhere
 peer_name() {
+	if [ "$OPENWRT" = 0 ]; then
+		printf '%s\n' "$PEERS" |
+			awk -v k="$2" '$1 == k { $1 = ""; gsub(/[[:space:][:cntrl:]=]/, ""); if (!f++) print }'
+		return
+	fi
 	local found='' name=''
 	config_load network
 	config_foreach match_peer "wireguard_$1" "$2"
-	echo "$name"
+	printf '%s\n' "$name"
 }
 
 # geo_key <ip>: cache key for a public unicast address (IPv4 as is, IPv6 as
@@ -182,18 +201,38 @@ geo_key() {
 		}'
 }
 
+# fetch <url>: print the response body
+fetch() {
+	if [ "$OPENWRT" = 1 ]; then
+		uclient-fetch -q -T 3 -O - "$1" 2>/dev/null
+	else
+		curl -fsS -m 3 "$1" 2>/dev/null
+	fi
+}
+
+# json_get <json> <key>: print a top-level value, nothing if it is missing
+json_get() {
+	if [ "$OPENWRT" = 1 ]; then
+		jsonfilter -s "$1" -e "@.$2" 2>/dev/null
+	else
+		printf '%s\n' "$1" | jq -r ".$2 // empty" 2>/dev/null
+	fi
+}
+
 # geo_fetch <ip> <key> <now>: query ipinfo.io and print a cache line
 # "key time asn isp country city" ("-" for empty), also storing it in
-# GEO_CACHE; fails quietly while backing off after an earlier failure
+# GEO_CACHE; fails quietly while backing off after an earlier failure or once
+# GEO_DEADLINE has passed
 geo_fetch() {
 	local until json line
+	[ "$(date +%s)" -le "$GEO_DEADLINE" ] || return 1
 	until=$(cat "$GEO_FAIL" 2>/dev/null)
 	case "$until" in
 		''|*[!0-9]*) ;;
 		*) [ "$3" -lt "$until" ] && [ "$until" -le $(($3 + GEO_BACKOFF)) ] && return 1 ;;
 	esac
-	if json=$(uclient-fetch -q -T 3 -O - "https://ipinfo.io/$1/json" 2>/dev/null) &&
-		[ -n "$(jsonfilter -s "$json" -e '@.ip' 2>/dev/null)" ]; then
+	if json=$(fetch "https://ipinfo.io/$1/json") &&
+		[ -n "$(json_get "$json" ip)" ]; then
 		if [ -e "$GEO_FAIL" ]; then
 			rm -f "$GEO_FAIL"
 			logger -t wireguard-endpoint-log -p daemon.info "ipinfo.io lookups working again"
@@ -204,15 +243,19 @@ geo_fetch() {
 		echo $(($3 + GEO_BACKOFF)) > "$GEO_FAIL"
 		return 1
 	fi
-	line=$(GEO_ORG=$(jsonfilter -s "$json" -e '@.org' 2>/dev/null) \
-		GEO_CITY=$(jsonfilter -s "$json" -e '@.city' 2>/dev/null) \
-		GEO_REGION=$(jsonfilter -s "$json" -e '@.region' 2>/dev/null) \
-		GEO_COUNTRY=$(jsonfilter -s "$json" -e '@.country' 2>/dev/null) \
+	line=$(GEO_ORG=$(json_get "$json" org) \
+		GEO_CITY=$(json_get "$json" city) \
+		GEO_REGION=$(json_get "$json" region) \
+		GEO_COUNTRY=$(json_get "$json" country) \
 		awk -v k="$2" -v t="$3" '
 		# clean <s>: drop whitespace and control characters, cap the length
 		function clean(s) {
 			gsub(/[[:space:][:cntrl:]=]/, "", s)
-			s = substr(s, 1, 64)
+			if (length(s) > 64) {
+				s = substr(s, 1, 64)
+				# do not leave half a UTF-8 character
+				sub(/[^ -~]+$/, "", s)
+			}
 			return s == "" ? "-" : s
 		}
 		BEGIN {
@@ -241,9 +284,9 @@ geo_fetch() {
 	[ $# -eq 6 ] || return 1
 	{
 		awk -v k="$1" '$1 != k' "$GEO_CACHE" 2>/dev/null
-		echo "$line"
+		printf '%s\n' "$line"
 	} | tail -n "$GEO_MAX" > "$GEO_CACHE.tmp" && mv "$GEO_CACHE.tmp" "$GEO_CACHE"
-	echo "$line"
+	printf '%s\n' "$line"
 }
 
 # geo_lookup <endpoint>: cache line for a public endpoint (cached, freshly
@@ -270,7 +313,7 @@ geo_lookup() {
 		set +f
 	fi
 	[ $# -eq 6 ] || return
-	echo "$line"
+	printf '%s\n' "$line"
 }
 
 # geo_fields <endpoint>: " City=... Country=... ISP=... ASN=..." for the
@@ -292,8 +335,30 @@ geo_fields() {
 	return 0
 }
 
+if [ "$OPENWRT" = 0 ]; then
+	printf '%s\n' "$PEERS" | awk '
+		{ sub(/\r$/, "") }
+		NF == 0 || $1 ~ /^#/ { next }
+		/"/ || NF < 2 || length($1) != 44 || $1 !~ /^[A-Za-z0-9+\/]+=$/ { bad = 1 }
+		END { exit bad }' ||
+		logger -t wireguard-endpoint-log -p daemon.err "PEERS has a line that is not '<public key> <name>', check its quotes: later settings may be ignored"
+fi
+
+# State is kept in memory, so every current endpoint is logged once per start.
+prev=''
+WG_FAILED=0
 while :; do
-	wg show all endpoints 2>/dev/null |
+	if ! endpoints=$(wg show all endpoints 2>/dev/null); then
+		[ "$WG_FAILED" = 1 ] ||
+			logger -t wireguard-endpoint-log -p daemon.err "wg show failed (it needs root or CAP_NET_ADMIN), retrying every ${INTERVAL}s"
+		WG_FAILED=1
+		sleep "$INTERVAL"
+		continue
+	fi
+	[ "$WG_FAILED" = 1 ] && logger -t wireguard-endpoint-log -p daemon.info "wg show working again"
+	WG_FAILED=0
+
+	cur=$(printf '%s\n' "$endpoints" |
 		awk -v iponly="$IP_ONLY" -v ignore="$IGNORE" '
 			function ip2n(a,  o) {
 				split(a, o, ".")
@@ -317,7 +382,7 @@ while :; do
 					net[i] = int(ip2n(p[1]) / size[i])
 				}
 			}
-			$3 == "(none)" || ignored($3) { next }
+			NF < 3 || $3 == "(none)" || ignored($3) { next }
 			{
 				if (iponly == "1") {
 					sub(/:[0-9]+$/, "", $3)
@@ -326,9 +391,13 @@ while :; do
 				}
 				print $1, $2, $3
 			}
-		' | sort -u > "$CUR"
+		' | sort -u) &&
+	new=$(printf '%s\n' "$prev" -- "$cur" |
+		awk '!s && $0 == "--" { s = 1; next } !s { seen[$0] = 1; next } $0 != "" && !($0 in seen)') ||
+		{ sleep "$INTERVAL"; continue; }
 
-	awk 'FILENAME == ARGV[1] { seen[$0] = 1; next } !($0 in seen)' "$PREV" "$CUR" |
+	GEO_DEADLINE=$(($(date +%s) + GEO_BUDGET))
+	[ -z "$new" ] || printf '%s\n' "$new" |
 	while read -r iface pub ep; do
 		name=$(peer_name "$iface" "$pub")
 		geo=''
@@ -336,6 +405,6 @@ while :; do
 		log "iface=$iface peer=${name:-unnamed}$geo endpoint=$ep pubkey=$pub"
 	done
 
-	mv "$CUR" "$PREV"
+	prev=$cur
 	sleep "$INTERVAL"
 done
